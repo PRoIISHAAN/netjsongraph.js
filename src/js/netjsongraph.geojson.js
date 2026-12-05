@@ -3,6 +3,31 @@ import getLeaflet from "./leaflet-loader";
  * Dedicated GeoJSON utilities for netjsongraph.js.
  */
 
+const toRad = (deg) => (deg * Math.PI) / 180;
+
+/**
+ * Approximate length of [lng, lat] positions, enough to rank lines: longitudes
+ * are scaled by the cosine of the latitude.
+ *
+ * @param {Array} coords  Array of [lng, lat] positions
+ * @return {number}
+ */
+export function lineLength(coords) {
+  let length = 0;
+  for (let i = 0; i + 1 < coords.length; i += 1) {
+    // `+` would concatenate positions given as strings
+    const [lng1, lat1] = coords[i].map(Number);
+    const [lng2, lat2] = coords[i + 1].map(Number);
+    const dx = (lng2 - lng1) * Math.cos(toRad((lat1 + lat2) / 2));
+    const segment = Math.hypot(dx, lat2 - lat1);
+    // A NaN would break the sort
+    if (Number.isFinite(segment)) {
+      length += segment;
+    }
+  }
+  return length;
+}
+
 /**
  * Signed area and centroid of a ring, computed with the shoelace formula.
  *
@@ -47,6 +72,19 @@ const crossings = (rings, y) => {
 };
 
 /**
+ * Polygons of a Polygon or MultiPolygon geometry which can be drawn, i.e. with
+ * a non-empty outer ring.
+ *
+ * @param {Object} geometry  GeoJSON Polygon or MultiPolygon geometry
+ * @return {Array}
+ */
+const polygonsOf = ({type, coordinates}) =>
+  (type === "Polygon" ? [coordinates] : coordinates || []).filter(
+    (polygon) =>
+      Array.isArray(polygon) && Array.isArray(polygon[0]) && polygon[0].length,
+  );
+
+/**
  * Position guaranteed to lie within a Polygon or MultiPolygon geometry.
  *
  * The centroid is preferred, but it can fall outside concave polygons or
@@ -57,14 +95,10 @@ const crossings = (rings, y) => {
  * @param {Object} geometry  GeoJSON Polygon or MultiPolygon geometry
  * @return {Array|null}  [lng, lat], null if the geometry has no positions
  */
-const interiorPoint = ({type, coordinates}) => {
-  const polygons = type === "Polygon" ? [coordinates] : coordinates;
+const interiorPoint = (geometry) => {
   let rings = null;
   let filled = null;
-  (polygons || []).forEach((polygon) => {
-    if (!Array.isArray(polygon) || !Array.isArray(polygon[0]) || !polygon[0].length) {
-      return;
-    }
+  polygonsOf(geometry).forEach((polygon) => {
     // The holes are subtracted from the area and from its moments, which
     // give the centroid of the filled shape
     const shape = {area: 0, x: 0, y: 0};
@@ -111,6 +145,24 @@ const interiorPoint = ({type, coordinates}) => {
   }
   return middle === null ? first : [middle, y];
 };
+
+/**
+ * Area of a Polygon or MultiPolygon geometry, holes excluded, unprojected: it
+ * only ranks overlapping polygons, which lie at similar latitudes.
+ *
+ * @param {Object} geometry  GeoJSON Polygon or MultiPolygon geometry
+ * @return {number}
+ */
+const geometryArea = (geometry) =>
+  polygonsOf(geometry).reduce(
+    (total, rings) =>
+      rings.reduce((sum, ring, i) => {
+        const area = Array.isArray(ring) && ring.length && measureRing(ring).area;
+        // A NaN would break the sort
+        return Number.isFinite(area) ? sum + (i ? -1 : 1) * Math.abs(area) : sum;
+      }, total),
+    0,
+  );
 
 /**
  * An empty identifier counts as absent.
@@ -190,21 +242,26 @@ export function geojsonToNetjson(geojson) {
     polygonCount += 1;
   };
 
-  const addEdge = (sourceId, targetId, props = {}) => {
-    links.push({source: sourceId, target: targetId, properties: props});
+  const addEdge = (sourceId, targetId, props, length) => {
+    links.push({
+      source: sourceId,
+      target: targetId,
+      properties: props,
+      _featureLength: length,
+    });
   };
 
-  const processCoordsSeq = (coords, props, closeRing = false) => {
+  const processCoordsSeq = (coords, props, closeRing, length = lineLength(coords)) => {
     for (let i = 0; i < coords.length - 1; i += 1) {
       const a = createNode(coords[i], props);
       const b = createNode(coords[i + 1], props);
-      addEdge(a, b, props);
+      addEdge(a, b, props, length);
     }
     if (closeRing && coords.length > 2) {
       // close the polygon ring (ensure topology correctness)
       const first = createNode(coords[0], props);
       const last = createNode(coords[coords.length - 1], props);
-      addEdge(last, first, props);
+      addEdge(last, first, props, length);
     }
   };
 
@@ -225,11 +282,13 @@ export function geojsonToNetjson(geojson) {
         // Tag nodes coming from line geometries
         processCoordsSeq(coordinates, {...props, _featureType: "LineString"}, false);
         break;
-      case "MultiLineString":
+      case "MultiLineString": {
+        const length = coordinates.reduce((sum, line) => sum + lineLength(line), 0);
         coordinates.forEach((line) =>
-          processCoordsSeq(line, {...props, _featureType: "LineString"}, false),
+          processCoordsSeq(line, {...props, _featureType: "LineString"}, false, length),
         );
         break;
+      }
       case "Polygon":
       case "MultiPolygon": {
         // Polygons nested in a GeometryCollection are not drawn as overlays,
@@ -316,6 +375,136 @@ function clickPolygonNode(self, feature, event) {
 }
 
 /**
+ * Remove the handlers bound by `bindPolygonEvents`, if any.
+ *
+ * @param {Object} self  NetJSONGraph instance
+ */
+function unbindPolygonEvents(self) {
+  if (!self.polygonZrHandlers) {
+    return;
+  }
+  self.polygonZrHandlers.globalout({});
+  const zr = self.echarts.getZr();
+  Object.entries(self.polygonZrHandlers).forEach(([type, handler]) => {
+    zr.off(type, handler);
+  });
+  delete self.polygonZrHandlers;
+}
+
+/**
+ * Forward the pointer events which hit no point or line to the smallest polygon
+ * under the cursor, as the ECharts canvas above the polygons receives them.
+ *
+ * @param {Object} self      NetJSONGraph instance
+ * @param {Object} overlays  L.GeoJSON group of the polygons
+ * @param {Map}    areas     Area of each feature
+ */
+function bindPolygonEvents(self, overlays, areas) {
+  const zr = self.echarts.getZr();
+  const map = self.leaflet;
+  const {point, Polyline} = getLeaflet();
+  // Leaflet's hit tests. As with SVG, a polygon without fill is hit on its border.
+  /* eslint-disable no-underscore-dangle */
+  const contains = (layer, layerPoint) =>
+    layer.options.fill === false
+      ? Polyline.prototype._containsPoint.call(layer, layerPoint, true)
+      : layer._containsPoint(layerPoint);
+  /* eslint-enable no-underscore-dangle */
+  let hovered = null;
+  const find = (event) => {
+    if (event.target) {
+      return null;
+    }
+    const containerPoint = point(event.offsetX, event.offsetY);
+    const layerPoint = map.containerPointToLayerPoint(containerPoint);
+    let layer = null;
+    overlays.eachLayer((candidate) => {
+      // Clustering removes hidden polygons from the map, not from the group
+      if (
+        map.hasLayer(candidate) &&
+        candidate.options.interactive !== false &&
+        contains(candidate, layerPoint) &&
+        // Of equal areas, the later layer is drawn on top
+        (!layer || areas.get(candidate.feature) <= areas.get(layer.feature))
+      ) {
+        layer = candidate;
+      }
+    });
+    return layer && {layer, containerPoint, layerPoint};
+  };
+  const fire = (type, {layer, containerPoint, layerPoint}, event) => {
+    layer.fire(
+      type,
+      {
+        latlng: map.layerPointToLatLng(layerPoint),
+        containerPoint,
+        layerPoint,
+        originalEvent: event.event,
+      },
+      true,
+    );
+  };
+  const leave = (event) => {
+    if (hovered) {
+      hovered.layer.fire(
+        "mouseout",
+        {originalEvent: event.event, ontoElement: Boolean(event.target)},
+        true,
+      );
+      hovered = null;
+    }
+  };
+  const forward = (type) => (event) => {
+    const hit = find(event);
+    if (hit) {
+      fire(type, hit, event);
+    }
+  };
+  self.polygonZrHandlers = {
+    click: forward("click"),
+    dblclick: forward("dblclick"),
+    contextmenu: forward("contextmenu"),
+    mousedown: forward("mousedown"),
+    mouseup: forward("mouseup"),
+    mousemove: (event) => {
+      if (map.dragging?.moving()) {
+        return;
+      }
+      const hit = find(event);
+      if (hit?.layer !== hovered?.layer) {
+        leave(event);
+        if (hit) {
+          fire("mouseover", hit, event);
+        }
+        hovered = hit;
+      } else if (hit) {
+        fire("mousemove", hit, event);
+      }
+      if (hit) {
+        zr.setCursorStyle("pointer");
+      }
+    },
+    globalout: leave,
+  };
+  Object.entries(self.polygonZrHandlers).forEach(([type, handler]) => {
+    zr.on(type, handler);
+  });
+}
+
+/**
+ * Remove the polygon overlays and their handlers.
+ *
+ * @param {Object} self  NetJSONGraph instance
+ */
+export function removePolygonOverlays(self) {
+  if (self.leaflet?.polygonGeoJSON) {
+    self.leaflet.removeLayer(self.leaflet.polygonGeoJSON);
+    delete self.leaflet.polygonGeoJSON;
+  }
+  unbindPolygonEvents(self);
+}
+
+/**
  * Add Polygon / MultiPolygon overlays from the original GeoJSON (if present)
  * onto the provided Leaflet map instance. This must be called *after* the
  * base map is initialised inside `mapRender` but before we start reacting to
@@ -333,10 +522,7 @@ function clickPolygonNode(self, feature, event) {
  */
 export function addPolygonOverlays(self, nodes = self.data?.nodes || []) {
   // A previous render left its group on the map, out of reach of clustering
-  if (self.leaflet?.polygonGeoJSON) {
-    self.leaflet.removeLayer(self.leaflet.polygonGeoJSON);
-    delete self.leaflet.polygonGeoJSON;
-  }
+  removePolygonOverlays(self);
   delete self.polygonNodes;
   if (!self.originalGeoJSON || !Array.isArray(self.originalGeoJSON.features)) {
     return; // nothing to do
@@ -364,11 +550,15 @@ export function addPolygonOverlays(self, nodes = self.data?.nodes || []) {
   if (!polygonFeatures.length) {
     return;
   }
+  // Larger polygons first, so that smaller ones lie on top
+  const areas = new Map(polygonFeatures.map((f) => [f, geometryArea(f.geometry)]));
+  polygonFeatures.sort((a, b) => areas.get(b) - areas.get(a));
 
   let polygonPane = map.getPane("njg-polygons");
   if (!polygonPane) {
     polygonPane = map.createPane("njg-polygons");
-    polygonPane.style.zIndex = 410; // above overlayPane (400)
+    // Below overlayPane (400), which holds the ECharts points and lines
+    polygonPane.style.zIndex = 390;
   }
 
   const defaultStyle = {
@@ -405,31 +595,43 @@ export function addPolygonOverlays(self, nodes = self.data?.nodes || []) {
       },
       onEachFeature: (feature, layer) => {
         const node = self.polygonNodes.get(feature);
-        const hover = (active) => {
+        const targetOf = () => {
           const dataIndex = self.polygonDataIndices?.get(node.id);
-          if (dataIndex === undefined) {
-            return;
-          }
-          const target = {seriesIndex: 0, dataIndex};
-          if (!active || self.config.showMapLabelsAtZoom !== false) {
+          return dataIndex === undefined ? null : {seriesIndex: 0, dataIndex};
+        };
+        const hover = (active, ontoElement = false) => {
+          const target = targetOf();
+          if (target && (!active || self.config.showMapLabelsAtZoom !== false)) {
             self.echarts.dispatchAction({
               type: active ? "highlight" : "downplay",
               ...target,
             });
           }
-          self.echarts.dispatchAction(
-            active ? {type: "showTip", ...target} : {type: "hideTip"},
-          );
+          if (active) {
+            if (target) {
+              self.echarts.dispatchAction({type: "showTip", ...target});
+            }
+          } else if (!ontoElement) {
+            self.echarts.dispatchAction({type: "hideTip"});
+          }
         };
         layer.on("click", (event) => clickPolygonNode(self, feature, event));
         layer.on("mouseover", () => hover(true));
-        layer.on("mouseout", () => hover(false));
+        layer.on("mouseout", (event) => hover(false, event?.ontoElement));
+        // ECharts hides its tooltip on every move that hits none of its elements
+        layer.on("mousemove", () => {
+          const target = targetOf();
+          if (target) {
+            self.echarts.dispatchAction({type: "showTip", ...target});
+          }
+        });
       },
       ...self.config.geoOptions,
     },
   ).addTo(map);
 
   self.leaflet.polygonGeoJSON = polygonLayer;
+  bindPolygonEvents(self, polygonLayer, areas);
 }
 
 /**

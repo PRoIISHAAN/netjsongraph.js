@@ -347,6 +347,7 @@ describe("addPolygonOverlays on a rerender", () => {
         ],
       },
       leaflet: map,
+      echarts: {getZr: () => ({on: jest.fn(), off: jest.fn()})},
       config: {geoOptions: {}, onClickElement: jest.fn()},
     };
     const polygonsOnMap = () => {
@@ -398,6 +399,7 @@ describe("addPolygonOverlays on a rerender", () => {
         features: [square("big", -31, 34, 2), square("small", -29.6, 35.4, 0.4)],
       },
       leaflet: map,
+      echarts: {getZr: () => ({on: jest.fn(), off: jest.fn()})},
       config: {geoOptions: {}, onClickElement: jest.fn()},
     };
     const drawOrder = () => {

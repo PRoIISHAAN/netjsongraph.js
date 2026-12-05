@@ -847,7 +847,8 @@ describe("Chart Rendering Test", () => {
     const zoomedIn = await getPolygons(7);
     expect(zoomedIn.clustered).toEqual([]);
     expect(zoomedIn.hidden).toEqual([]);
-    expect(zoomedIn.shown).toEqual(["Austria", "Sample MultiPolygon"]);
+    // Larger polygons are drawn first
+    expect(zoomedIn.shown).toEqual(["Sample MultiPolygon", "Austria"]);
     const consoleErrors = await captureConsoleErrors(driver);
     printConsoleErrors(consoleErrors);
     expect(consoleErrors.length).toBe(0);

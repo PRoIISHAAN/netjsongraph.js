@@ -13,6 +13,8 @@ import getLeaflet from "./leaflet-loader";
 import {
   addPolygonOverlays,
   isPolygon,
+  lineLength,
+  removePolygonOverlays,
   updatePolygonOverlays,
 } from "./netjsongraph.geojson";
 
@@ -28,6 +30,25 @@ use([
   ScatterChart,
   GraphicComponent,
 ]);
+
+/**
+ * Sort map lines longest first, so that shorter ones, drawn later, lie on top.
+ *
+ * @param  {Array}  lines  Data of the lines series
+ * @return {Array}  The same array, sorted
+ */
+const sortLines = (lines) => {
+  const ranked = lines.map((line) => ({
+    line,
+    // eslint-disable-next-line no-underscore-dangle
+    length: line.link._featureLength ?? lineLength(line.coords),
+  }));
+  ranked.sort((a, b) => b.length - a.length);
+  ranked.forEach(({line}, i) => {
+    lines[i] = line;
+  });
+  return lines;
+};
 
 /**
  * @class
@@ -163,7 +184,6 @@ class NetJSONGraphRender {
         params.componentSubType !== "lines" &&
         params.data &&
         !params.data.cluster &&
-        !isPolygon(params.data.node) &&
         configs.mapOptions?.nodePopup?.show &&
         self.leaflet
       ) {
@@ -213,17 +233,13 @@ class NetJSONGraphRender {
       if (params.data && !params.data.cluster) {
         const {node} = params.data;
         if (configs.mapOptions?.nodePopup?.show) {
-          if (!isPolygon(node)) {
-            // Let Leaflet process the same click before opening the popup, so
-            // it cannot immediately close it or hide the click from listeners.
-            setTimeout(() => {
-              if (self.popupSelection === popupSelection) {
-                self.gui.loadNodePopup(node);
-              }
-            }, 0);
-          } else {
-            self.gui.loadNodePopup(node);
-          }
+          // Let Leaflet process the same click before opening the popup, so
+          // it cannot immediately close it or hide the click from listeners.
+          setTimeout(() => {
+            if (self.popupSelection === popupSelection) {
+              self.gui.loadNodePopup(node);
+            }
+          }, 0);
         }
         if (isPolygon(node)) {
           self.config.onClickElement.call(self, "Feature", {
@@ -481,6 +497,7 @@ class NetJSONGraphRender {
       }
     });
 
+    sortLines(linesData);
     nodesData = nodesData.concat(clusters);
     const series = [
       {
@@ -488,6 +505,8 @@ class NetJSONGraphRender {
         type: "scatter",
         name: "nodes",
         coordinateSystem: "leaflet",
+        // Above the lines series, whose default z is 2
+        z: 3,
         cursor: configs.mapOptions.nodeConfig.cursor,
         data: nodesData,
         label: {
@@ -636,6 +655,7 @@ class NetJSONGraphRender {
    */
   graphRender(JSONData, self) {
     self.el.classList.remove("njg-map");
+    removePolygonOverlays(self);
     self.utils.echartsSetOption(self.utils.generateGraphOption(JSONData, self), self);
     window.onresize = () => {
       self.echarts.resize();
@@ -938,7 +958,21 @@ class NetJSONGraphRender {
         self.polygonDataIndices = polygonIndices;
       }
       opts.series.forEach((obj, index) => {
-        self.echarts.appendData({seriesIndex: index, data: obj.data});
+        if (obj.type !== "lines") {
+          self.echarts.appendData({seriesIndex: index, data: obj.data});
+          return;
+        }
+        if (!obj.data.length) {
+          return;
+        }
+        // echarts.appendData would draw them last, above shorter lines
+        const data = self.echarts.getModel().getSeriesByIndex(index).getData();
+        const lines = Array.from({length: data.count()}, (_, i) =>
+          data.getRawDataItem(i),
+        );
+        self.echarts.setOption({
+          series: [{id: obj.id, data: sortLines(lines.concat(obj.data))}],
+        });
       });
       // modify this.data
       self.utils.mergeData(JSONData, self);

@@ -703,7 +703,9 @@ const netjson = geojsonToNetjson(myGeoJSON);
 
 The output includes a node for each Polygon and MultiPolygon feature, with the
 `_featureType: "Polygon"` and `_featureIndex` properties. These nodes have no
-shape: netjsongraph.js draws the shapes from the original GeoJSON.
+shape: netjsongraph.js draws the shapes from the original GeoJSON. Each link of
+a LineString or MultiLineString feature has a `_featureLength` property, the
+total length of the feature's lines.
 
 ### Polygons
 

@@ -1474,6 +1474,7 @@ describe("mapRender – polygon overlay & moveend bbox logic", () => {
       echarts: {
         setOption: jest.fn(),
         on: jest.fn(),
+        getZr: () => ({on: jest.fn(), off: jest.fn()}),
         _api: {
           getCoordinateSystems: jest.fn(() => [{getLeaflet: () => mockLeaflet}]),
         },
@@ -2337,6 +2338,7 @@ const renderPolygonMap = ({
     echarts: {
       setOption: jest.fn(),
       on: jest.fn(),
+      getZr: () => ({on: jest.fn(), off: jest.fn()}),
       _api: {getCoordinateSystems: jest.fn(() => [{getLeaflet: () => leaflet}])},
     },
     utils: {
@@ -2782,6 +2784,7 @@ describe("addPolygonOverlays with maxPointsFetched", () => {
     });
     map.event = map.utils.createEvent();
     map.leaflet = {getPane: jest.fn(), createPane: jest.fn(() => ({style: {}}))};
+    map.echarts = {getZr: () => ({on: jest.fn(), off: jest.fn()})};
     await new Promise((resolve) => {
       map.setConfig({
         maxPointsFetched: 2,
